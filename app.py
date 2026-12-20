@@ -2,58 +2,38 @@
 import os
 from pathlib import Path
 
-import faiss
-import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 from google import genai
 from pydantic import BaseModel
-from sentence_transformers import SentenceTransformer
 
 load_dotenv()
 
 app = FastAPI()
 
-# Gemini API setup
-api_key = os.getenv("GEMINI_API_KEY")
-client = genai.Client(api_key=api_key)
-
-# College data folder
-DATA_FOLDER = Path("data")
-
-# Load embedding model
-embedding_model = SentenceTransformer(
-    "sentence-transformers/all-MiniLM-L6-v2"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-# Read all college information files
+api_key = os.getenv("GEMINI_API_KEY")
+client = genai.Client(api_key=api_key) if api_key else None
+
+DATA_FOLDER = Path(__file__).resolve().parent / "data"
+
 college_documents = []
 
 for file_path in DATA_FOLDER.glob("*.txt"):
     content = file_path.read_text(encoding="utf-8")
-
     if content.strip():
-        college_documents.append({
-            "filename": file_path.name,
-            "content": content
-        })
+        college_documents.append(
+            f"FILE: {file_path.name}\n{content}"
+        )
 
-# Create FAISS index
-if college_documents:
-    embeddings = embedding_model.encode(
-        [doc["content"] for doc in college_documents],
-        convert_to_numpy=True,
-        normalize_embeddings=True
-    )
-
-    embeddings = np.asarray(embeddings, dtype="float32")
-
-    faiss_index = faiss.IndexFlatIP(embeddings.shape[1])
-    faiss_index.add(embeddings)
-else:
-    faiss_index = None
+college_context = "\n\n".join(college_documents)
 
 
 class ChatRequest(BaseModel):
@@ -62,7 +42,7 @@ class ChatRequest(BaseModel):
 
 @app.get("/")
 def home():
-    return FileResponse("static/index.html")
+    return {"message": "P.T. Lee CNCET College AI Backend"}
 
 
 @app.get("/api/health")
@@ -81,49 +61,20 @@ def chat(request: ChatRequest):
         if not question:
             return {"answer": "Please enter a question."}
 
-        # Search relevant college information
-        relevant_context = ""
+        if client is None:
+            return {"answer": "Gemini API key is not configured."}
 
-        if faiss_index is not None:
-            question_embedding = embedding_model.encode(
-                [question],
-                convert_to_numpy=True,
-                normalize_embeddings=True
-            )
-
-            question_embedding = np.asarray(
-                question_embedding,
-                dtype="float32"
-            )
-
-            scores, indices = faiss_index.search(
-                question_embedding, k=min(3, len(college_documents))
-            )
-
-            for index in indices[0]:
-                if index >= 0:
-                    doc = college_documents[index]
-                    relevant_context += (
-                        f"\nFile: {doc['filename']}\n"
-                        f"{doc['content']}\n"
-                    )
-
-        # Send college information to Gemini
         prompt = f"""
 You are the official AI assistant for P.T. Lee CNCET College.
 
-Answer questions using the college information provided below.
-
-Rules:
-- Give accurate and helpful answers.
-- Use the provided college information whenever relevant.
-- Do not invent college details.
-- If the requested information is unavailable, clearly say so.
-- Answer in the language used by the student.
-- Be polite and concise.
+Answer using the college information below.
+Do not invent college details.
+If information is unavailable, clearly say so.
+Reply in the language used by the student.
+Be polite and concise.
 
 COLLEGE INFORMATION:
-{relevant_context}
+{college_context}
 
 STUDENT QUESTION:
 {question}
@@ -134,7 +85,9 @@ STUDENT QUESTION:
             contents=prompt
         )
 
-        return {"answer": response.text or "No answer was generated."}
+        return {
+            "answer": response.text or "No answer was generated."
+        }
 
     except Exception as e:
         return {"answer": f"Error: {str(e)}"}
